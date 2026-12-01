@@ -1,0 +1,23 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test the zoom engine
+        run: swift test
+      - name: Build the demo for the iOS Simulator
+        run: |
+          xcodebuild build \
+            -project Demo/FluidTimelineDemo.xcodeproj \
+            -scheme FluidTimelineDemo \
+            -destination 'generic/platform=iOS Simulator' \
+            CODE_SIGNING_ALLOWED=NO
