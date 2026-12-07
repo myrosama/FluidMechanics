@@ -5,14 +5,22 @@ import UIKit
 @MainActor
 final class PageView: UIView {
     let scrollView = UIScrollView()
-    let playButton = Glass.button(symbol: "play.fill", label: "Play")
+    let playButton = Glass.button(symbol: "play.fill", label: localized("Play"))
     private(set) var index = -1
+    /// The item shown: a page keeps it when the library inserts items before it (`move(to:)`).
+    private(set) var itemID: String?
     private(set) var aspect: CGFloat = 1
+    private var isVideo = false
     var onZoom: (() -> Void)?
 
     private let imageView = UIImageView()
     private var request: (any MediaRequest)?
     private var detailRequest: (any MediaRequest)?
+    private var dwellRequest: (any MediaRequest)?
+    /// Shown while an original is on its way (after a short wait, so a fast one never flashes it), as in Photos.
+    private let loading = Glass.capsule()
+    private let spinner = UIActivityIndicatorView(style: .medium)
+    private var loadingDelay: Task<Void, Never>?
     private var imagePixels = 0
     private weak var library: (any MediaLibrary)?
 
@@ -37,39 +45,87 @@ final class PageView: UIView {
         imageView.isAccessibilityElement = true
         imageView.accessibilityTraits = .image
         scrollView.addSubview(imageView)
+        playerView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        imageView.addSubview(playerView)
         addSubview(playButton)
+        loading.contentView.addSubview(spinner)
+        loading.alpha = 0
+        loading.isUserInteractionEnabled = false
+        spinner.startAnimating()
+        addSubview(loading)
     }
 
     @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
 
     func configure(index: Int, item: MediaItem, placeholder: CGImage?, library: any MediaLibrary, maxPixels: Int) {
         self.index = index
+        itemID = item.id
         self.library = library
         aspect = item.aspectRatio
         imagePixels = 0
         imageView.image = nil
-        imageView.accessibilityLabel = item.isVideo ? "Video" : "Photo"
+        imageView.accessibilityLabel = item.isVideo ? localized("Video") : localized("Photo")
+        isVideo = item.isVideo
         playButton.isHidden = !item.isVideo
         scrollView.zoomScale = 1
         if let placeholder { show(placeholder) }
         request?.cancel()
         detailRequest?.cancel()
         detailRequest = nil
+        dwellRequest?.cancel()
+        dwellRequest = nil
+        let id = item.id
         request = library.requestImage(at: index, kind: .full(maxPixels: maxPixels)) { [weak self] image, _ in
-            guard let self, self.index == index else { return }
+            guard let self, itemID == id else { return }
             show(image)
         }
         setNeedsLayout()
         layoutIfNeeded()
     }
 
+    /// The video, or a Live Photo's motion: inside the picture, so it fills the same frame and zooms with it.
+    let playerView = PlayerView()
+
+    /// Shows the player's first frame over the picture once it is ready (no flash of black).
+    func showPlayer(_ visible: Bool, duration: TimeInterval = 0.2) {
+        UIView.animate(withDuration: duration) { self.playerView.alpha = visible ? 1 : 0 }
+        playButton.isHidden = !isVideo || visible || playerView.player != nil
+    }
+
+    /// The same item at a new place in the library (items were inserted or removed before it).
+    /// `id`: the item's id there (a phone photo whose upload landed is now its cloud copy).
+    func move(to index: Int, id: String) { self.index = index; itemID = id }
+
+    private func setLoading(_ on: Bool) {
+        loadingDelay?.cancel()
+        guard on else {
+            UIView.animate(withDuration: 0.2) { self.loading.alpha = 0 }
+            return
+        }
+        loadingDelay = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(350))
+            guard let self, !Task.isCancelled else { return }
+            UIView.animate(withDuration: 0.2) { self.loading.alpha = 1 }
+            // an original that never comes (the network went): the indicator does not stay for ever
+            try? await Task.sleep(for: .seconds(30))
+            guard !Task.isCancelled else { return }
+            UIView.animate(withDuration: 0.2) { self.loading.alpha = 0 }
+        }
+    }
+
     func prepareForReuse() {
+        setLoading(false)
         request?.cancel()
         detailRequest?.cancel()
+        dwellRequest?.cancel()
         request = nil
         detailRequest = nil
+        dwellRequest = nil
         index = -1
+        itemID = nil
         imageView.image = nil
+        playerView.player = nil
+        playerView.alpha = 0
     }
 
     private func show(_ image: CGImage) {
@@ -100,12 +156,19 @@ final class PageView: UIView {
             scrollView.maximumZoomScale = 1
             scrollView.zoomScale = 1
             imageView.frame = CGRect(origin: .zero, size: fit)
+            playerView.frame = imageView.bounds
             scrollView.contentSize = fit
             scrollView.maximumZoomScale = max(4, fillScale * 1.6)
         }
         centerContent()
         playButton.bounds.size = CGSize(width: 64, height: 64)
         playButton.center = CGPoint(x: bounds.midX, y: bounds.midY)
+        // the photo's bottom trailing corner, kept clear of the filmstrip and the toolbar (and on screen when zoomed)
+        let r = imageRect.intersection(bounds), side: CGFloat = 34
+        let floor = bounds.height - safeAreaInsets.bottom - 118
+        loading.frame = CGRect(x: max(r.maxX, side + 16) - side - 12, y: min(max(r.maxY, side + 16), floor) - side - 8,
+                               width: side, height: side)
+        spinner.center = CGPoint(x: side / 2, y: side / 2)
         applyInfoTransform()
     }
 
@@ -156,11 +219,25 @@ final class PageView: UIView {
 
     private func loadDetailIfNeeded() {
         guard detailRequest == nil, scrollView.zoomScale > 1.3, let library, index >= 0 else { return }
-        let index = index
-        detailRequest = library.requestImage(at: index, kind: .full(maxPixels: 4800)) { [weak self] image, _ in
-            guard let self, self.index == index else { return }
+        let id = itemID
+        detailRequest = library.requestImage(at: index, kind: .original(zoomed: true)) { [weak self] image, _ in
+            guard let self, itemID == id else { return }
             show(image)
+            setLoading(false)
         }
+        setLoading(detailRequest?.isPending == true)
+    }
+
+    /// After a moment on the photo: the original, swapped in without a jump (it fills the same frame).
+    func loadOriginal() {
+        guard dwellRequest == nil, detailRequest == nil, let library, index >= 0 else { return }
+        let id = itemID
+        dwellRequest = library.requestImage(at: index, kind: .original(zoomed: false)) { [weak self] image, _ in
+            guard let self, itemID == id else { return }
+            show(image)
+            setLoading(false)
+        }
+        setLoading(dwellRequest?.isPending == true)
     }
 }
 

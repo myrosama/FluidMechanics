@@ -53,10 +53,10 @@ final class InfoPanelView: UIView {
     func update(with item: MediaItem) {
         dateLabel.text = item.creationDate.map {
             "\($0.formatted(.dateTime.weekday(.wide))) • \($0.formatted(date: .abbreviated, time: .shortened))"
-        } ?? "No date"
+        } ?? localized("No date")
         fileLabel.text = item.filename
         fileLabel.isHidden = item.filename == nil
-        kindLabel.text = item.isVideo ? "Video" : "Photo"
+        kindLabel.text = item.isVideo ? localized("Video") : localized("Photo")
         let megapixels = item.pixelSize.width * item.pixelSize.height / 1_000_000
         sizeLabel.text = String(format: "%.0f MP • %.0f × %.0f", megapixels, item.pixelSize.width, item.pixelSize.height)
     }

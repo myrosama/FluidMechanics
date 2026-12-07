@@ -38,7 +38,7 @@ public struct Spring: Hashable, Sendable {
 
 public extension Spring {
     /// The grid settling on a zoom level (critically damped, in log-scale space).
-    static let zoomSettle = Spring(response: 0.5)
+    static let zoomSettle = Spring(response: 0.58)
     /// A thumbnail growing into the full-screen viewer.
     static let viewerOpen = Spring(response: 0.26)
     /// The viewer shrinking back into its thumbnail.

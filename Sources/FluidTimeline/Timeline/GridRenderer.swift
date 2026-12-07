@@ -7,6 +7,7 @@ protocol GridRendererDelegate: AnyObject {
     func rendererItem(at index: Int) -> MediaItem
     func rendererImage(for id: String, tier: Int) -> (image: CGImage, isExact: Bool)?
     func rendererLoad(at index: Int, id: String, tier: Int, handler: @escaping @MainActor (CGImage) -> Void) -> any MediaRequest
+    func rendererIsSelected(at index: Int) -> Bool
 }
 
 /// Draws one zoom level.
@@ -141,6 +142,9 @@ final class GridRenderer {
 
         let item = delegate.rendererItem(at: index)
         tile.setBadge(level.isOverview ? nil : item.duration, size: tile.layer.bounds.size, scale: displayScale)
+        tile.setSymbol(level.isOverview ? nil : item.badgeSymbol, size: tile.layer.bounds.size, scale: displayScale)
+        tile.setSelected(delegate.rendererIsSelected(at: index), size: tile.layer.bounds.size, scale: displayScale)
+        tile.setHeart(!level.isOverview && item.isFavorite, size: tile.layer.bounds.size, scale: displayScale)
         let existing = delegate.rendererImage(for: item.id, tier: tier)
         tile.setImage(existing?.image)
         if existing?.isExact != true {
@@ -162,6 +166,24 @@ final class GridRenderer {
             pool.append(tile)
         } else {
             tile.layer.removeFromSuperlayer()
+        }
+    }
+
+    /// Reads the badges of these items again, for the tiles on screen. A change fades.
+    func refreshBadges(_ indices: Set<Int>) {
+        guard !level.isOverview, let delegate else { return }
+        for tile in tiles.values where indices.contains(tile.index) {
+            let item = delegate.rendererItem(at: tile.index)
+            tile.setSymbol(item.badgeSymbol, size: tile.layer.bounds.size, scale: displayScale, animated: true)
+            tile.setHeart(item.isFavorite, size: tile.layer.bounds.size, scale: displayScale)
+        }
+    }
+
+    /// Reads every visible tile's selection again.
+    func refreshSelection() {
+        guard let delegate else { return }
+        for tile in tiles.values where tile.index >= 0 {
+            tile.setSelected(delegate.rendererIsSelected(at: tile.index), size: tile.layer.bounds.size, scale: displayScale)
         }
     }
 
@@ -187,6 +209,10 @@ private final class Tile {
     var request: (any MediaRequest)?
     private(set) var image: CGImage?
     private var badge: CATextLayer?
+    private var symbol: CALayer?
+    private var symbolName: String?
+    private var check: CALayer?
+    private var heart: CALayer?
 
     init() {
         layer.contentsGravity = .resize
@@ -227,7 +253,127 @@ private final class Tile {
         if text.superlayer == nil { layer.addSublayer(text) }
     }
 
+    /// An SF Symbol in the top trailing corner, white with a soft shadow like the duration.
+    func setSymbol(_ name: String?, size: CGSize, scale: CGFloat, animated: Bool = false) {
+        guard name != symbolName || (name != nil && symbol?.superlayer == nil) else { return }
+        symbolName = name
+        guard let name else {
+            if animated, let symbol {
+                CATransaction.begin()
+                CATransaction.setAnimationDuration(0.35)
+                symbol.opacity = 0
+                CATransaction.commit()
+            } else {
+                symbol?.removeFromSuperlayer()
+                symbol = nil
+            }
+            return
+        }
+        let side = min(max(size.width * 0.14, 11), 17)
+        let layer = symbol ?? CALayer()
+        symbol = layer
+        CATransaction.begin()
+        CATransaction.setDisableActions(!animated)
+        CATransaction.setAnimationDuration(0.3)
+        layer.contents = Self.symbolImage(name, side: side, scale: scale)
+        layer.contentsGravity = .resizeAspect
+        layer.contentsScale = scale
+        layer.shadowColor = UIColor.black.cgColor
+        layer.shadowOpacity = 0.45
+        layer.shadowRadius = 2
+        layer.shadowOffset = .zero
+        layer.opacity = 1
+        layer.frame = CGRect(x: size.width - side - 5, y: 5, width: side, height: side)
+        if layer.superlayer == nil { self.layer.addSublayer(layer) }
+        CATransaction.commit()
+    }
+
+    /// Photos' selection: a blue check in the bottom corner over a light veil; a video's length makes room for it.
+    func setSelected(_ on: Bool, size: CGSize, scale: CGFloat) {
+        guard on != (check != nil) else { return }
+        badge?.isHidden = on
+        guard on else {
+            check?.removeFromSuperlayer()
+            check = nil
+            layer.sublayers?.first { $0.name == "veil" }?.removeFromSuperlayer()
+            return
+        }
+        let veil = CALayer()
+        veil.name = "veil"
+        veil.frame = CGRect(origin: .zero, size: size)
+        veil.backgroundColor = UIColor.white.withAlphaComponent(0.18).cgColor
+        layer.addSublayer(veil)
+        let side = min(max(size.width * 0.2, 18), 24)
+        let mark = CALayer()
+        mark.contents = Self.checkImage(side: side, scale: scale)
+        mark.contentsScale = scale
+        mark.frame = CGRect(x: size.width - side - 5, y: size.height - side - 5, width: side, height: side)
+        mark.shadowColor = UIColor.black.cgColor
+        mark.shadowOpacity = 0.3
+        mark.shadowRadius = 2
+        mark.shadowOffset = .zero
+        layer.addSublayer(mark)
+        check = mark
+    }
+
+    /// Photos' favourite mark: a small white heart in the bottom leading corner.
+    func setHeart(_ on: Bool, size: CGSize, scale: CGFloat) {
+        guard on != (heart != nil) else { return }
+        guard on else { heart?.removeFromSuperlayer(); heart = nil; return }
+        let side = min(max(size.width * 0.12, 10), 15)
+        let mark = CALayer()
+        mark.contents = Self.symbolImage("heart.fill", side: side, scale: scale)
+        mark.contentsScale = scale
+        mark.contentsGravity = .resizeAspect
+        mark.frame = CGRect(x: 5, y: size.height - side - 5, width: side, height: side)
+        mark.shadowColor = UIColor.black.cgColor
+        mark.shadowOpacity = 0.45
+        mark.shadowRadius = 2
+        mark.shadowOffset = .zero
+        layer.addSublayer(mark)
+        heart = mark
+    }
+
+    private static var checkCache: [Int: CGImage] = [:]
+
+    private static func checkImage(side: CGFloat, scale: CGFloat) -> CGImage? {
+        let key = Int(side * scale)
+        if let cached = checkCache[key] { return cached }
+        let configuration = UIImage.SymbolConfiguration(pointSize: side, weight: .semibold)
+            .applying(UIImage.SymbolConfiguration(paletteColors: [.white, .systemBlue]))
+        guard let image = UIImage(systemName: "checkmark.circle.fill", withConfiguration: configuration) else { return nil }
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = scale
+        let rendered = UIGraphicsImageRenderer(size: CGSize(width: side, height: side), format: format).image { _ in
+            UIColor.white.setFill()
+            UIBezierPath(ovalIn: CGRect(x: 0, y: 0, width: side, height: side)).fill()   // the white ring
+            image.draw(in: CGRect(x: 1.5, y: 1.5, width: side - 3, height: side - 3))
+        }.cgImage
+        checkCache[key] = rendered
+        return rendered
+    }
+
+    private static var symbolCache: [String: CGImage] = [:]
+
+    private static func symbolImage(_ name: String, side: CGFloat, scale: CGFloat) -> CGImage? {
+        let key = "\(name)/\(Int(side * scale))"
+        if let cached = symbolCache[key] { return cached }
+        let configuration = UIImage.SymbolConfiguration(pointSize: side * 0.82, weight: .semibold)
+        guard let image = UIImage(systemName: name, withConfiguration: configuration)?
+            .withTintColor(.white, renderingMode: .alwaysOriginal) else { return nil }
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = scale
+        let rendered = UIGraphicsImageRenderer(size: CGSize(width: side, height: side), format: format).image { _ in
+            let fit = MotionMath.aspectFit(image.size.width / max(image.size.height, 1), in: CGRect(x: 0, y: 0, width: side, height: side))
+            image.draw(in: fit)
+        }.cgImage
+        symbolCache[key] = rendered
+        return rendered
+    }
+
     func reset() {
+        if check != nil { setSelected(false, size: .zero, scale: 1) }
+        heart?.removeFromSuperlayer(); heart = nil
         request?.cancel()
         request = nil
         index = -1

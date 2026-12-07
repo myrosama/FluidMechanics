@@ -1,4 +1,5 @@
 #if canImport(UIKit)
+import AVFoundation
 import UIKit
 
 /// A photo or video as the timeline sees it.
@@ -10,15 +11,21 @@ public struct MediaItem: Identifiable, Hashable, Sendable {
     public var duration: TimeInterval?
     public var isFavorite: Bool
     public var filename: String?
+    /// An SF Symbol shown in the tile's top corner (outside the overview), e.g. a backup state.
+    public var badgeSymbol: String?
+    /// A Live Photo: it moves briefly on arriving in the viewer and plays fully while held (`livePhotoMotion`).
+    public var isLivePhoto: Bool
 
     public init(id: String, creationDate: Date?, pixelSize: CGSize, duration: TimeInterval? = nil,
-                isFavorite: Bool = false, filename: String? = nil) {
+                isFavorite: Bool = false, filename: String? = nil, badgeSymbol: String? = nil, isLivePhoto: Bool = false) {
         self.id = id
         self.creationDate = creationDate
         self.pixelSize = pixelSize
         self.duration = duration
         self.isFavorite = isFavorite
         self.filename = filename
+        self.badgeSymbol = badgeSymbol
+        self.isLivePhoto = isLivePhoto
     }
 
     public var aspectRatio: CGFloat {
@@ -42,6 +49,12 @@ public struct MonthSection: Hashable, Sendable {
 /// Work that can be abandoned when a tile scrolls away.
 public protocol MediaRequest: Sendable {
     func cancel()
+    /// False when the library declined the request (nothing will arrive): no loading indicator for it.
+    var isPending: Bool { get }
+}
+
+public extension MediaRequest {
+    var isPending: Bool { true }
 }
 
 public enum MediaImageKind: Hashable, Sendable {
@@ -49,6 +62,9 @@ public enum MediaImageKind: Hashable, Sendable {
     case thumbnail(pixels: Int)
     /// The whole picture, no larger than this many pixels on its long edge.
     case full(maxPixels: Int)
+    /// The original at full resolution. `zoomed`: the photo was zoomed into, so it is wanted now; otherwise it is an
+    /// upgrade after a moment on the photo, which a library may skip (e.g. on mobile data).
+    case original(zoomed: Bool)
 }
 
 /// Where the timeline gets its photos. Items are ordered oldest to newest.
@@ -59,6 +75,10 @@ public protocol MediaLibrary: AnyObject {
     var onChange: (() -> Void)? { get set }
 
     func item(at index: Int) -> MediaItem
+
+    /// Where an item is now, so a reload keeps the photo being looked at in place even when items
+    /// were inserted before it. Nil when it is gone (or the library cannot tell).
+    func index(of id: String) -> Int?
 
     /// Loads an image. The handler may run several times as better versions arrive, always on
     /// the main actor and never before this method returns.
@@ -75,11 +95,24 @@ public protocol MediaLibrary: AnyObject {
 
     /// Presents playback for a video. Ignored by libraries without video.
     func play(at index: Int, from presenter: UIViewController)
+
+    /// A video for the viewer's own native player, inside its page. Nil: the page's play button calls `play(at:from:)`.
+    func playerItem(at index: Int) async -> AVPlayerItem?
+
+    /// The viewer started (true) or stopped (false) playing a video, e.g. to set the audio session.
+    func videoPlaybackChanged(_ playing: Bool)
+
+    /// A Live Photo's motion clip. Nil: it stays a still.
+    func livePhotoMotion(at index: Int) async -> AVPlayerItem?
 }
 
 public extension MediaLibrary {
+    func index(of id: String) -> Int? { nil }
     func prepareThumbnails(for indices: Range<Int>, pixels: Int) {}
     func play(at index: Int, from presenter: UIViewController) {}
+    func playerItem(at index: Int) async -> AVPlayerItem? { nil }
+    func videoPlaybackChanged(_ playing: Bool) {}
+    func livePhotoMotion(at index: Int) async -> AVPlayerItem? { nil }
 }
 
 /// Groups dates into months. Expects dates in ascending order.

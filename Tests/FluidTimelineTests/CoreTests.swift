@@ -114,6 +114,25 @@ import Testing
         [130, 400, 477, 803].map { CGPoint(x: x, y: $0) }
     }
 
+    /// A release settles on one of the two levels around the fingers, however fast it was: a quick pinch out of the
+    /// overview lands on the next level, never two away (operator, 2026-12-07: "too fast").
+    @Test func aFastPinchMovesOneLevel() {
+        let focus = CGPoint(x: 219, y: 477)
+        for (scale, velocity) in [(1.15, 30.0), (1.4, 9.0), (1.05, 6.0)] {
+            var e = engine(level: 0)
+            e.begin(at: focus)
+            e.update(scale: scale, focus: focus)
+            e.release(velocity: velocity)
+            #expect(e.level == 1, "scale \(scale), velocity \(velocity) settled on level \(e.level)")
+        }
+        // and back: a fast pinch in from 3 columns stops at 5, not in the overview
+        var e = engine(level: 2)
+        e.begin(at: focus)
+        e.update(scale: 0.9, focus: focus)
+        e.release(velocity: -30)
+        #expect(e.level == 1)
+    }
+
     /// The photo under the fingers stays under the fingers at every scale.
     @Test(arguments: focuses) func anchorNeverLeavesTheFinger(focus: CGPoint) throws {
         for level in 0...3 {
