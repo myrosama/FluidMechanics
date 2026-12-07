@@ -318,19 +318,24 @@ public struct ZoomEngine: Sendable {
         zoomDrift = distance * share
         drift = SpringValue(Double(distance * (1 - share)), velocity: Double(MotionMath.clamp(panVelocity, -1500...1500)), target: 0)
         logPitch.target = Double(log(restingPitch))
-        logPitch.velocity = Double(MotionMath.clamp(velocity, -9...9))
+        logPitch.velocity = Double(MotionMath.clamp(velocity, -Self.maxSettleVelocity...Self.maxSettleVelocity))
     }
+
+    /// How much of the fingers' speed a settle keeps (log scale per second). 9 snapped (operator, 2026-12-07).
+    static let maxSettleVelocity: CGFloat = 4
 
     /// Picks the level a release should settle on.
     func destination(velocity: CGFloat) -> Int {
         let logs = pitches.map { log($0) }
         let current = CGFloat(logPitch.value)
-        let projected = current + MotionMath.clamp(velocity, -9...9) * 0.16
-        if projected <= logs[0] { return 0 }
-        if projected >= logs[logs.count - 1] { return logs.count - 1 }
+        // Speed only decides between the two levels around where the fingers are: a quick pinch moves one
+        // level, never two (operator, 2026-12-07: "too fast").
+        if current <= logs[0] { return 0 }
+        if current >= logs[logs.count - 1] { return logs.count - 1 }
         var k = 0
-        while k + 2 < logs.count, logs[k + 1] <= projected { k += 1 }
-        let t = (projected - logs[k]) / (logs[k + 1] - logs[k])
+        while k + 2 < logs.count, logs[k + 1] <= current { k += 1 }
+        let projected = current + MotionMath.clamp(velocity, -9...9) * 0.1
+        let t = MotionMath.clamp((projected - logs[k]) / (logs[k + 1] - logs[k]), 0...1)
         // Lean towards wherever the gesture was already going, so a short deliberate pinch
         // moves one level instead of falling back.
         let direction = abs(velocity) > 0.2 ? velocity : current - trackingStart

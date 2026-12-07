@@ -1,4 +1,5 @@
 #if canImport(UIKit)
+import AVKit
 import UIKit
 
 /// What the viewer needs from whatever it was opened from.
@@ -12,6 +13,21 @@ public protocol ViewerControllerDelegate: AnyObject {
     func viewer(_ viewer: ViewerController, didShowItemAt index: Int?)
     /// The viewer is done and can be removed.
     func viewerDidClose(_ viewer: ViewerController)
+    /// More actions for an item, behind the "…" button at the top. Nil: no button.
+    func viewer(_ viewer: ViewerController, menuForItemAt index: Int) -> UIMenu?
+    /// Shares the item (e.g. its original). False: the viewer shares the picture on screen.
+    func viewer(_ viewer: ViewerController, shareItemAt index: Int, from source: UIView) -> Bool
+    /// Whether this item has a trash button (checked on every page).
+    func viewer(_ viewer: ViewerController, canDeleteItemAt index: Int) -> Bool
+    /// The trash button was tapped: confirm and delete.
+    func viewer(_ viewer: ViewerController, deleteItemAt index: Int, from source: UIView)
+}
+
+public extension ViewerControllerDelegate {
+    func viewer(_ viewer: ViewerController, menuForItemAt index: Int) -> UIMenu? { nil }
+    func viewer(_ viewer: ViewerController, shareItemAt index: Int, from source: UIView) -> Bool { false }
+    func viewer(_ viewer: ViewerController, canDeleteItemAt index: Int) -> Bool { false }
+    func viewer(_ viewer: ViewerController, deleteItemAt index: Int, from source: UIView) {}
 }
 
 /// A full-screen photo browser that opens out of, and closes back into, a thumbnail.
@@ -22,7 +38,8 @@ public protocol ViewerControllerDelegate: AnyObject {
 @MainActor
 public final class ViewerController: UIViewController {
     public weak var delegate: ViewerControllerDelegate?
-    public private(set) var currentIndex: Int
+    public private(set) var currentIndex: Int { didSet { currentID = library.item(at: currentIndex).id } }
+    private var currentID: String?
 
     private enum State { case opening, open, dragging, returning, closing }
 
@@ -37,12 +54,18 @@ public final class ViewerController: UIViewController {
     private let titlePill = Glass.capsule()
     private let titleLabel = UILabel()
     private let subtitleLabel = UILabel()
-    private let backButton = Glass.button(symbol: "chevron.backward", label: "Back")
-    private let shareButton = Glass.button(symbol: "square.and.arrow.up", label: "Share")
+    private let backButton = Glass.button(symbol: "chevron.backward", label: localized("Back"))
+    private let shareButton = Glass.button(symbol: "square.and.arrow.up", label: localized("Share"))
     private let actionPill = Glass.capsule()
-    private let favoriteButton = Glass.plainButton(symbol: "heart", label: "Favorite")
-    private let infoButton = Glass.plainButton(symbol: "info.circle", label: "Info")
+    private let favoriteButton = Glass.plainButton(symbol: "heart", label: localized("Favorite"))
+    private let infoButton = Glass.plainButton(symbol: "info.circle", label: localized("Info"))
     private let filmstrip = FilmstripView()
+    private let moreButton = Glass.button(symbol: "ellipsis", label: localized("More"))
+    private let muteButton = Glass.button(symbol: "speaker.wave.2.fill", label: localized("Mute"))
+    private let videoControls = VideoControlsView()
+    private let liveBadge = Glass.button(symbol: "livephoto", title: "LIVE", label: localized("Live Photo"))
+    private let livePress = UILongPressGestureRecognizer()
+    private let deleteButton = Glass.button(symbol: "trash", label: localized("Delete"))
 
     private lazy var driver = DisplayLinkDriver { [weak self] in self?.tick($0) }
     private var heroRect = SpringRect(.zero)
@@ -70,13 +93,41 @@ public final class ViewerController: UIViewController {
 
     private static let pageGap: CGFloat = 40
 
+    /// Waits a moment on a settled photo, then asks for its original (D44); swiping on cancels it.
+    private var dwell: Task<Void, Never>?
+
+    /// The current page's player: its video, or a Live Photo's motion.
+    private var video: VideoPlayback?
+    @MainActor private final class VideoPlayback {
+        var index: Int
+        var id: String
+        let isLive: Bool
+        var player: AVPlayer?
+        var task: Task<Void, Never>?
+        var ready: NSKeyValueObservation?
+        var timeObserver: Any?
+        var endObserver: (any NSObjectProtocol)?
+        var atEnd = false
+        init(index: Int, id: String, isLive: Bool) { self.index = index; self.id = id; self.isLive = isLive }
+    }
+    /// Sound on or off for every video this visit, as in Photos.
+    private var muted = false
+
     public init(library: any MediaLibrary, index: Int) {
         self.library = library
         currentIndex = index
+        currentID = library.item(at: index).id
         super.init(nibName: nil, bundle: nil)
     }
 
     @available(*, unavailable) required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    /// However the viewer goes (closed, or dismissed with its grid at sign-out), nothing keeps playing.
+    public override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        detachVideo()
+        driver.stop()
+    }
 
     public override var prefersStatusBarHidden: Bool { !chromeVisible || info.target > 0.5 }
     public override var preferredStatusBarUpdateAnimation: UIStatusBarAnimation { .fade }
@@ -114,6 +165,28 @@ public final class ViewerController: UIViewController {
         titlePill.contentView.addSubview(subtitleLabel)
         topBar.addSubview(titlePill)
         topBar.addSubview(backButton)
+        topBar.addSubview(moreButton)
+        topBar.addSubview(muteButton)
+        muteButton.addAction(UIAction { [weak self] _ in self?.toggleMute() }, for: .primaryActionTriggered)
+        liveBadge.isUserInteractionEnabled = false
+        liveBadge.configuration?.imagePadding = 4
+        liveBadge.configuration?.preferredSymbolConfigurationForImage = .init(pointSize: 11, weight: .bold)
+        liveBadge.configuration?.attributedTitle = AttributedString("LIVE", attributes: AttributeContainer([.font: UIFont.systemFont(ofSize: 11, weight: .bold)]))
+        topBar.addSubview(liveBadge)
+        videoControls.onPlayPause = { [weak self] in self?.togglePlayback() }
+        videoControls.onSeek = { [weak self] seconds, ended in self?.seek(to: seconds, ended: ended) }
+        videoControls.alpha = 0
+        view.addSubview(videoControls)
+        moreButton.showsMenuAsPrimaryAction = true
+        moreButton.menu = UIMenu(children: [UIDeferredMenuElement.uncached { [weak self] done in
+            guard let self else { return done([]) }
+            done(delegate?.viewer(self, menuForItemAt: currentIndex)?.children ?? [])
+        }])
+        bottomBar.addSubview(deleteButton)
+        deleteButton.addAction(UIAction { [weak self] _ in
+            guard let self else { return }
+            delegate?.viewer(self, deleteItemAt: currentIndex, from: deleteButton)
+        }, for: .primaryActionTriggered)
         backButton.addAction(UIAction { [weak self] _ in self?.close() }, for: .primaryActionTriggered)
 
         actionPill.contentView.addSubview(favoriteButton)
@@ -156,6 +229,11 @@ public final class ViewerController: UIViewController {
         dismissPinch.delegate = self
         view.addGestureRecognizer(dismissPinch)
 
+        livePress.minimumPressDuration = 0.25
+        livePress.addTarget(self, action: #selector(handleLivePress))
+        livePress.delegate = self
+        view.addGestureRecognizer(livePress)
+
         doubleTap.numberOfTapsRequired = 2
         doubleTap.addTarget(self, action: #selector(handleDoubleTap))
         doubleTap.delegate = self
@@ -177,13 +255,19 @@ public final class ViewerController: UIViewController {
         let wide = min(bounds.width, 700), x = (bounds.width - wide) / 2
         topBar.frame = CGRect(x: x, y: top + 4, width: wide, height: 44)
         backButton.frame = CGRect(x: 20, y: 0, width: 44, height: 44)
+        moreButton.frame = CGRect(x: wide - 20 - 44, y: 0, width: 44, height: 44)
+        // beside the "…" menu, or in its place when the photo has none (a phone-only video)
+        muteButton.frame = CGRect(x: wide - 20 - 44 - (moreButton.isHidden ? 0 : 54), y: 0, width: 44, height: 44)
+        liveBadge.frame = CGRect(x: 20, y: 44 + 10, width: 64, height: 28)   // under the back button, as in Photos
         layoutTitle()
         bottomBar.frame = CGRect(x: x, y: bounds.height - bottom - 48, width: wide, height: 48)
         shareButton.frame = CGRect(x: 28, y: 0, width: 48, height: 48)
+        deleteButton.frame = CGRect(x: wide - 28 - 48, y: 0, width: 48, height: 48)
         actionPill.frame = CGRect(x: wide / 2 - 58, y: 0, width: 116, height: 48)
         favoriteButton.frame = CGRect(x: 4, y: 0, width: 54, height: 48)
         infoButton.frame = CGRect(x: 58, y: 0, width: 54, height: 48)
         filmstrip.frame = CGRect(x: 20, y: bottomBar.frame.minY - 8 - 44, width: bounds.width - 40, height: 44)
+        videoControls.frame = CGRect(x: 16, y: bottomBar.frame.minY - 10 - 52, width: bounds.width - 32, height: 52)
 
         let stride = bounds.width + Self.pageGap
         pager.frame = CGRect(x: 0, y: 0, width: stride, height: bounds.height)
@@ -199,19 +283,52 @@ public final class ViewerController: UIViewController {
     public func libraryDidChange() {
         guard state != .closing else { return }
         guard library.count > 0 else { return finishClosing() }
+        // the photo on screen is still there (a backup landing, say): move the pages, keep the video and the zoom
+        if state == .open, let id = currentID, let now = library.index(of: id), pages[currentIndex]?.itemID == id {
+            var moved: [Int: PageView] = [:]
+            for (_, page) in pages {
+                if let pid = page.itemID, let i = library.index(of: pid), moved[i] == nil {
+                    page.move(to: i, id: library.item(at: i).id)
+                    moved[i] = page
+                } else {
+                    page.prepareForReuse()
+                    page.removeFromSuperview()
+                    pagePool.append(page)
+                }
+            }
+            pages = moved
+            if let video {
+                if let i = library.index(of: video.id) { video.index = i; video.id = library.item(at: i).id } else { detachVideo() }
+            }
+            currentIndex = now
+            filmstrip.count = library.count
+            filmstrip.reload()
+            filmstrip.setPosition(CGFloat(currentIndex))
+            updateItemDetails()
+            view.setNeedsLayout()
+            view.layoutIfNeeded()
+            updatePages()
+            delegate?.viewer(self, didShowItemAt: currentIndex)
+            if video == nil { attachVideo() }   // a player still in place keeps its state (paused stays paused)
+            return
+        }
         for (_, page) in pages {
             page.prepareForReuse()
             page.removeFromSuperview()
             pagePool.append(page)
         }
+        detachVideo()
         pages.removeAll()
-        currentIndex = min(currentIndex, library.count - 1)
+        // the same photo if it is still there (items may have been inserted before it), else the nearest place
+        currentIndex = currentID.flatMap { library.index(of: $0) } ?? min(currentIndex, library.count - 1)
         filmstrip.count = library.count
         filmstrip.reload()
+        filmstrip.setPosition(CGFloat(currentIndex))
         updateItemDetails()
         view.setNeedsLayout()
         view.layoutIfNeeded()
         delegate?.viewer(self, didShowItemAt: currentIndex)
+        attachVideo()
     }
 
     private func layoutTitle() {
@@ -228,7 +345,7 @@ public final class ViewerController: UIViewController {
     public func open() {
         view.layoutIfNeeded()
         let item = library.item(at: currentIndex)
-        let target = MotionMath.aspectFit(item.aspectRatio, in: view.bounds)
+        let target = fit(item)
         let source = delegate?.viewer(self, frameForItemAt: currentIndex)
         let start = source ?? target.insetBy(dx: target.width * 0.1, dy: target.height * 0.1)
 
@@ -286,6 +403,7 @@ public final class ViewerController: UIViewController {
         hero.isHidden = true
         chromePresence = 1
         applyChrome()
+        attachVideo()
     }
 
     /// Shrinks back into the thumbnail.
@@ -320,6 +438,7 @@ public final class ViewerController: UIViewController {
     }
 
     private func finishClosing() {
+        detachVideo()
         driver.stop()
         heroRequest?.cancel()
         delegate?.viewer(self, didShowItemAt: nil)
@@ -329,6 +448,7 @@ public final class ViewerController: UIViewController {
     /// Swaps the page for the hero without anything appearing to happen.
     private func beginTransitionFromPage() {
         driver.stop()
+        video?.player?.pause()   // the photo flies as the video's still; play resumes if it comes back
         if let page = pages[currentIndex], state == .open {
             let rect = page.convert(page.imageRect, to: view)
             heroRect = SpringRect(rect)
@@ -459,7 +579,7 @@ public final class ViewerController: UIViewController {
         state = .returning
         transitionStart = heroRect.rect
         transitionStartAlpha = backdrop.alpha
-        heroRect.target = MotionMath.aspectFit(library.item(at: currentIndex).aspectRatio, in: view.bounds)
+        heroRect.target = fit(library.item(at: currentIndex))
         heroRect.setCenterVelocity(velocity)
         UIView.animate(withDuration: 0.25) {
             self.chromePresence = 1
@@ -554,8 +674,11 @@ public final class ViewerController: UIViewController {
     private func applyChrome() {
         let base = chromeVisible ? chromePresence : 0
         let hiddenByInfo = 1 - MotionMath.progress(CGFloat(info.value), from: 0, to: 0.4)
+        let isVideo = library.count > 0 && library.item(at: currentIndex).isVideo
         topBar.alpha = base * hiddenByInfo
-        filmstrip.alpha = base * hiddenByInfo
+        // a video's own bar (play, its frames) takes the filmstrip's place, as in Photos
+        filmstrip.alpha = isVideo ? 0 : base * hiddenByInfo
+        videoControls.alpha = isVideo ? base * hiddenByInfo : 0
         bottomBar.alpha = base
     }
 
@@ -564,6 +687,9 @@ public final class ViewerController: UIViewController {
     private var fullPixels: Int {
         Int(max(view.bounds.width, view.bounds.height) * max(traitCollection.displayScale, 1))
     }
+
+    /// Where an item rests on screen: photos and videos alike fill it.
+    private func fit(_ item: MediaItem) -> CGRect { MotionMath.aspectFit(item.aspectRatio, in: view.bounds) }
 
     private func layout(_ page: PageView, at index: Int) {
         page.frame = CGRect(x: CGFloat(index) * (view.bounds.width + Self.pageGap), y: 0,
@@ -598,10 +724,7 @@ public final class ViewerController: UIViewController {
 
     private func makePage() -> PageView {
         let page = PageView()
-        page.playButton.addAction(UIAction { [weak self] _ in
-            guard let self else { return }
-            library.play(at: currentIndex, from: self)
-        }, for: .primaryActionTriggered)
+        page.playButton.addAction(UIAction { [weak self] _ in self?.togglePlayback() }, for: .primaryActionTriggered)
         // A pinch that starts by closing the fingers belongs to dismissal, not to zoom.
         page.scrollView.pinchGestureRecognizer?.require(toFail: dismissPinch)
         page.scrollView.panGestureRecognizer.require(toFail: dismissPan)
@@ -616,10 +739,12 @@ public final class ViewerController: UIViewController {
         isLayingOut = false
         setCurrent(index)
         filmstrip.setPosition(CGFloat(index))
+        attachVideo()
     }
 
     private func setCurrent(_ index: Int) {
         guard index != currentIndex else { return }
+        detachVideo()
         pages[currentIndex]?.scrollView.setZoomScale(1, animated: false)
         currentIndex = index
         hero.reset()
@@ -630,13 +755,20 @@ public final class ViewerController: UIViewController {
 
     private func updateItemDetails() {
         let item = library.item(at: currentIndex)
+        // per photo: a phone-only photo and a cloud photo can sit side by side
+        moreButton.isHidden = delegate?.viewer(self, menuForItemAt: currentIndex) == nil
+        muteButton.isHidden = !item.isVideo
+        liveBadge.isHidden = !item.isLivePhoto
+        view.setNeedsLayout()
+        if !item.isVideo { videoControls.reset() }
+        deleteButton.isHidden = delegate?.viewer(self, canDeleteItemAt: currentIndex) != true
         if let date = item.creationDate {
             let calendar = Calendar.current
             let isRecent = calendar.dateComponents([.day], from: date, to: Date()).day ?? 100 < 6
             titleLabel.text = isRecent ? date.formatted(.dateTime.weekday(.wide)) : date.formatted(.dateTime.month(.wide).day().year())
             subtitleLabel.text = date.formatted(date: .omitted, time: .shortened)
         } else {
-            titleLabel.text = item.isVideo ? "Video" : "Photo"
+            titleLabel.text = item.isVideo ? localized("Video") : localized("Photo")
             subtitleLabel.text = nil
         }
         layoutTitle()
@@ -649,7 +781,7 @@ public final class ViewerController: UIViewController {
     private func updateFavorite(_ favorite: Bool, animated: Bool) {
         let image = UIImage(systemName: favorite ? "heart.fill" : "heart")
         favoriteButton.configuration?.image = image
-        favoriteButton.accessibilityValue = favorite ? "On" : "Off"
+        favoriteButton.accessibilityValue = favorite ? localized("On") : localized("Off")
         guard animated, favorite, !UIAccessibility.isReduceMotionEnabled else { return }
         favoriteButton.imageView?.addSymbolEffect(.bounce)
     }
@@ -668,11 +800,195 @@ public final class ViewerController: UIViewController {
     }
 
     private func share() {
+        if delegate?.viewer(self, shareItemAt: currentIndex, from: shareButton) == true { return }
         guard let image = pages[currentIndex]?.image else { return }
         let controller = UIActivityViewController(activityItems: [image], applicationActivities: nil)
         controller.popoverPresentationController?.sourceView = shareButton
         controller.popoverPresentationController?.sourceRect = shareButton.bounds
         present(controller, animated: true)
+    }
+}
+
+// MARK: - Video
+
+extension ViewerController {
+    /// The page came to rest: a video plays in it (as in Photos), a Live Photo plays its short hint, and a photo's
+    /// original is asked for after a second.
+    private func attachVideo() {
+        settled()
+        guard state == .open, library.count > 0 else { return }
+        let item = library.item(at: currentIndex)
+        if item.isLivePhoto, !item.isVideo { return playLive(hint: true) }
+        guard item.isVideo else { return }
+        // back from a drag that did not close: the same player goes on (paused stays paused)
+        if let video, video.id == currentID, let player = video.player, pages[currentIndex]?.playerView.player === player {
+            if !video.atEnd, videoControls.isPlaying { player.play() }
+            return
+        }
+        detachVideo()
+        let index = currentIndex, playback = VideoPlayback(index: index, id: item.id, isLive: false)
+        video = playback
+        playback.task = Task { [weak self, library] in
+            let playerItem = await library.playerItem(at: index)
+            // the photo may have moved in the library meanwhile: follow it by id
+            guard let self, let playerItem, video === playback, state == .open, currentID == playback.id,
+                  let page = pages[currentIndex] else { return }
+            let player = AVPlayer(playerItem: playerItem)
+            player.isMuted = muted
+            playback.player = player
+            page.playerView.player = player
+            observeReady(page, playback)
+            playback.timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 30), queue: .main) { [weak self] t in
+                MainActor.assumeIsolated { self?.videoControls.setProgress(t.seconds) }
+            }
+            playback.endObserver = NotificationCenter.default.addObserver(forName: AVPlayerItem.didPlayToEndTimeNotification,
+                                                                          object: playerItem, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    playback.atEnd = true
+                    self?.videoControls.setPlaying(false)
+                }
+            }
+            var seconds = item.duration ?? 0
+            if seconds <= 0 { seconds = (try? await playerItem.asset.load(.duration))?.seconds ?? 0 }
+            guard video === playback else { return }
+            videoControls.load(playerItem.asset, duration: seconds.isFinite ? seconds : 0)
+            library.videoPlaybackChanged(true)
+            player.play()
+            videoControls.setPlaying(true)
+        }
+    }
+
+    /// The player's first frame is there: it fades in over the picture (never a flash of black).
+    private func observeReady(_ page: PageView, _ playback: VideoPlayback) {
+        let fade = playback.isLive ? 0.12 : 0.2
+        playback.ready = page.playerView.playerLayer.observe(\.isReadyForDisplay, options: [.initial, .new]) { [weak page] layer, _ in
+            guard layer.isReadyForDisplay else { return }
+            DispatchQueue.main.async { MainActor.assumeIsolated { page?.showPlayer(true, duration: fade) } }
+        }
+    }
+
+    private func togglePlayback() {
+        guard let video, let player = video.player, !video.isLive else { return attachVideo() }
+        if player.timeControlStatus == .playing {
+            player.pause()
+            videoControls.setPlaying(false)
+        } else {
+            if video.atEnd { player.seek(to: .zero); video.atEnd = false }
+            player.play()
+            videoControls.setPlaying(true)
+        }
+    }
+
+    private func seek(to seconds: Double, ended: Bool) {
+        guard let video, let player = video.player, !video.isLive else { return }
+        if !ended { player.pause() }
+        video.atEnd = false
+        player.seek(to: CMTime(seconds: seconds, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+        if ended, videoControls.isPlaying { player.play() }
+    }
+
+    private func toggleMute() {
+        muted.toggle()
+        video?.player?.isMuted = muted
+        muteButton.configuration?.image = UIImage(systemName: muted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+        muteButton.accessibilityLabel = muted ? localized("Unmute") : localized("Mute")
+    }
+
+    // MARK: Live Photos
+
+    /// A Live Photo moves: briefly and silently on arriving (`hint`), as in Photos, or the whole clip with sound
+    /// while it is held. Then it settles back on the still.
+    private func playLive(hint: Bool) {
+        guard state == .open, library.count > 0 else { return }
+        let index = currentIndex, item = library.item(at: index)
+        guard item.isLivePhoto else { return }
+        if let video, video.isLive, video.id == item.id, let player = video.player, let page = pages[index] {
+            // the clip is here already: play it again
+            player.isMuted = hint
+            player.seek(to: .zero)
+            player.play()
+            page.showPlayer(true, duration: 0.12)
+            scheduleLiveEnd(video, hint: hint)
+            return
+        }
+        detachVideo()
+        let playback = VideoPlayback(index: index, id: item.id, isLive: true)
+        video = playback
+        playback.task = Task { [weak self, library] in
+            let motion = await library.livePhotoMotion(at: index)
+            guard let self, let motion, video === playback, state == .open, currentID == playback.id,
+                  let page = pages[currentIndex] else { return }
+            let player = AVPlayer(playerItem: motion)
+            player.isMuted = hint
+            playback.player = player
+            page.playerView.player = player
+            observeReady(page, playback)
+            playback.endObserver = NotificationCenter.default.addObserver(forName: AVPlayerItem.didPlayToEndTimeNotification,
+                                                                          object: motion, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.endLive(playback) }
+            }
+            if !hint { library.videoPlaybackChanged(true) }
+            player.play()
+            scheduleLiveEnd(playback, hint: hint)
+        }
+    }
+
+    /// The hint stops after a moment (Photos' "vitality" is a breath, not the whole clip).
+    private func scheduleLiveEnd(_ playback: VideoPlayback, hint: Bool) {
+        guard hint else { return }
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(1.4))
+            guard let self, video === playback, playback.player?.isMuted == true else { return }
+            endLive(playback)
+        }
+    }
+
+    private func endLive(_ playback: VideoPlayback) {
+        guard video === playback else { return }
+        playback.player?.pause()
+        pages[playback.index]?.showPlayer(false, duration: 0.3)
+        library.videoPlaybackChanged(false)
+    }
+
+    @objc private func handleLivePress(_ gesture: UILongPressGestureRecognizer) {
+        switch gesture.state {
+        case .began:
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            playLive(hint: false)
+        case .ended, .cancelled, .failed:
+            if let video, video.isLive { endLive(video) }
+        default: break
+        }
+    }
+
+    /// The page came to rest: after a second there, its photo's original (fast swiping fetches nothing extra).
+    private func settled() {
+        dwell?.cancel()
+        guard state == .open, library.count > 0, !library.item(at: currentIndex).isVideo else { return }
+        let id = currentID
+        dwell = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(1))
+            guard let self, !Task.isCancelled, state == .open, currentID == id else { return }
+            pages[currentIndex]?.loadOriginal()
+        }
+    }
+
+    private func detachVideo() {
+        dwell?.cancel()
+        guard let playback = video else { return }
+        video = nil
+        playback.task?.cancel()
+        playback.ready = nil
+        if let t = playback.timeObserver { playback.player?.removeTimeObserver(t) }
+        if let e = playback.endObserver { NotificationCenter.default.removeObserver(e) }
+        guard let player = playback.player else { return }
+        player.pause()
+        if let page = pages[playback.index], page.playerView.player === player {
+            page.playerView.player = nil
+            page.showPlayer(false, duration: 0)
+        }
+        playback.player = nil
+        library.videoPlaybackChanged(false)
     }
 }
 
@@ -686,6 +1002,11 @@ extension ViewerController: UIScrollViewDelegate {
         filmstrip.setPosition(position)
         setCurrent(MotionMath.clamp(Int(position.rounded()), 0...(library.count - 1)))
     }
+
+    public func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
+        guard state == .open else { return }
+        attachVideo()
+    }
 }
 
 // MARK: - Gestures
@@ -698,6 +1019,9 @@ extension ViewerController: UIGestureRecognizerDelegate {
             let velocity = dismissPan.velocity(in: view)
             guard abs(velocity.y) > abs(velocity.x) else { return false }
             return state == .open || velocity.y > 0
+        }
+        if gesture === livePress {
+            return state == .open && library.count > 0 && library.item(at: currentIndex).isLivePhoto && info.value < 0.01
         }
         if gesture === dismissPinch {
             guard state == .open, info.value < 0.01, pages[currentIndex]?.isZoomed == false else { return false }

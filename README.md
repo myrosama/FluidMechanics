@@ -121,8 +121,8 @@ The budget at 120 Hz is 8.3 ms. Numbers from real iPhones are welcome.
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md). Good places to start: video playback inside the viewer,
-multi-selection by dragging, rotation while dismissing, and sectioned layouts.
+See [CONTRIBUTING.md](CONTRIBUTING.md). Good places to start: rotation while dismissing, sectioned layouts,
+and scrolling at the screen's edge during a drag-select.
 
 ## License
 

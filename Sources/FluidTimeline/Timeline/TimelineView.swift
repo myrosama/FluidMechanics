@@ -9,11 +9,20 @@ public protocol TimelineViewDelegate: AnyObject {
     func timelineViewDidUpdate(_ view: TimelineView)
     /// The library's contents changed.
     func timelineViewDidReload(_ view: TimelineView)
+    /// Whether a tile shows as selected (`isSelecting`).
+    func timelineView(_ view: TimelineView, isItemSelectedAt index: Int) -> Bool
+    /// A sideways drag across tiles while selecting: from the item it began on to the one under the finger now.
+    func timelineView(_ view: TimelineView, didDragSelectFrom start: Int, to end: Int, ended: Bool)
+    /// The long-press menu for a photo (its preview is the tile's picture). Nil: none.
+    func timelineView(_ view: TimelineView, menuForItemAt index: Int) -> UIMenu?
 }
 
 public extension TimelineViewDelegate {
     func timelineViewDidUpdate(_ view: TimelineView) {}
     func timelineViewDidReload(_ view: TimelineView) {}
+    func timelineView(_ view: TimelineView, isItemSelectedAt index: Int) -> Bool { false }
+    func timelineView(_ view: TimelineView, didDragSelectFrom start: Int, to end: Int, ended: Bool) {}
+    func timelineView(_ view: TimelineView, menuForItemAt index: Int) -> UIMenu? { nil }
 }
 
 /// A photo grid that zooms continuously between column counts.
@@ -48,6 +57,20 @@ public final class TimelineView: UIView {
     private let scrollView = UIScrollView()
     private let pinch = UIPinchGestureRecognizer()
     private let tap = UITapGestureRecognizer()
+    private let selectPan = UIPanGestureRecognizer()
+    private lazy var menuInteraction = UIContextMenuInteraction(delegate: self)
+    /// The tile lifted by a long press: a stand-in at its frame, gone when the menu ends.
+    private var lifted: UIImageView?
+    private var selectStart: Int?
+
+    /// Taps select (the delegate decides) and a sideways drag selects a run of photos; vertical drags still scroll.
+    public var isSelecting = false {
+        didSet {
+            guard isSelecting != oldValue else { return }
+            selectPan.isEnabled = isSelecting
+            reloadSelection()
+        }
+    }
     private lazy var driver = DisplayLinkDriver { [weak self] in self?.tick($0) }
 
     private let store = ThumbnailStore()
@@ -63,6 +86,10 @@ public final class TimelineView: UIView {
     private var focusVelocityY: CGFloat = 0
     private var lastFocusTime: CFTimeInterval = 0
     private var preparedCenter: Int?
+    /// The photo at the centre of the screen, by id: a reload finds it again even when items were
+    /// inserted before it (months arriving oldest last).
+    private var anchorID: String?
+    private var anchorIndex: Int?
     private var monthTask: Task<Void, Never>?
 
     /// A grid on its way out: no longer part of the zoom, but still fading.
@@ -95,6 +122,14 @@ public final class TimelineView: UIView {
         tap.addTarget(self, action: #selector(handleTap))
         tap.delegate = self
         scrollView.addGestureRecognizer(tap)
+        selectPan.addTarget(self, action: #selector(handleSelectPan))
+        selectPan.maximumNumberOfTouches = 1
+        selectPan.isEnabled = false   // only while selecting: otherwise scrolling never waits on it
+        selectPan.delegate = self
+        scrollView.addGestureRecognizer(selectPan)
+        // scrolling waits for the select drag to decline (at once, unless selecting and moving sideways)
+        scrollView.panGestureRecognizer.require(toFail: selectPan)
+        scrollView.addInteraction(menuInteraction)
     }
 
     @available(*, unavailable) required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
@@ -105,9 +140,9 @@ public final class TimelineView: UIView {
         old?.onChange = nil
         library?.onChange = { [weak self] in
             guard let self else { return }
-            reloadData()
-            layoutIfNeeded()
-            delegate?.timelineViewDidReload(self)
+            // never under the fingers or mid-settle (it would reset the zoom): once the grid is at rest
+            guard engine.phase == .resting else { pendingReload = true; return }
+            libraryDidChange()
         }
         store.removeAll()
         hasPositioned = false
@@ -115,9 +150,26 @@ public final class TimelineView: UIView {
         reloadData()
     }
 
+    private var pendingReload = false
+
+    /// Leaving the screen (the app locking a private grid, say): an open long-press menu and its preview go too.
+    public override func willMove(toWindow newWindow: UIWindow?) {
+        super.willMove(toWindow: newWindow)
+        if newWindow == nil { menuInteraction.dismissMenu() }
+    }
+
+    private func libraryDidChange() {
+        reloadData()
+        layoutIfNeeded()
+        delegate?.timelineViewDidReload(self)
+        // the tiles VoiceOver (and UI tests) know about are rebuilt only when told
+        UIAccessibility.post(notification: .layoutChanged, argument: nil)
+    }
+
     /// Reads the library again, staying where we are if possible.
     public func reloadData() {
         needsConfiguration = true
+        anchorIndex = nil
         removeAllRenderers()
         setNeedsLayout()
         monthTask?.cancel()
@@ -151,11 +203,12 @@ public final class TimelineView: UIView {
         monthLabels.frame = bounds
         scrollView.frame = bounds
         isSyncing = false
-        if reconfigure { configure(keeping: anchor, atEnd: wasAtEnd) }
+        if reconfigure { configure(keeping: anchorID.flatMap { library?.index(of: $0) } ?? anchor, atEnd: wasAtEnd) }
     }
 
     private func configure(keeping anchor: Int?, atEnd wasAtEnd: Bool) {
         needsConfiguration = false
+        pendingReload = false   // the library is read afresh here
         let center = CGPoint(x: bounds.midX, y: bounds.midY)
         let oldColumns = engine.levels.isEmpty ? nil : engine.levels[engine.level].columns
 
@@ -228,6 +281,12 @@ public final class TimelineView: UIView {
             var placement = item.placement
             placement.origin.y -= engine.contentOffsetY - item.offset
             item.renderer.apply(placement, viewport: bounds)
+        }
+
+        if !needsConfiguration, engine.phase == .resting, let library,
+           let index = engine.nearestItem(to: CGPoint(x: bounds.midX, y: bounds.midY)), index != anchorIndex, index < library.count {
+            anchorIndex = index
+            anchorID = library.item(at: index).id
         }
 
         let overview = placements.first.flatMap { $0.level == 0 && engine.levels[0].isOverview ? $0 : nil }
@@ -339,6 +398,7 @@ public final class TimelineView: UIView {
             engine.finishSettling()
             syncScrollView()
             refresh()
+            if pendingReload { pendingReload = false; libraryDidChange() }   // at rest without a settle
             return
         }
         engine.zoom(to: level, at: focus)
@@ -362,9 +422,13 @@ public final class TimelineView: UIView {
             for renderer in renderers where resting.map({ !renderer.matches($0) }) ?? true {
                 fadeOutBackdrop(renderer)
             }
+            UIAccessibility.post(notification: .layoutChanged, argument: nil)
         }
         refresh()
-        if engine.phase == .resting { driver.stop() }
+        if engine.phase == .resting {
+            driver.stop()
+            if pendingReload { pendingReload = false; libraryDidChange() }
+        }
     }
 
     private func fadeOutBackdrop(_ renderer: GridRenderer) {
@@ -386,7 +450,8 @@ public final class TimelineView: UIView {
         let point = gesture.location(in: self)
         guard let index = engine.item(at: point), let placement = engine.dominantPlacement else { return }
         if engine.levels[placement.level].isOverview {
-            setLevel(min(initialLevel, engine.levels.count - 1), at: point)
+            // one level in, keeping the tapped photo under the finger (not straight to the start level)
+            setLevel(min(placement.level + 1, engine.levels.count - 1), at: point)
         } else {
             delegate?.timelineView(self, didSelectItemAt: index)
         }
@@ -403,6 +468,44 @@ public final class TimelineView: UIView {
         let tier = ThumbnailStore.tiers[ThumbnailStore.tiers.count - 1]
         return store.bestImage(for: library.item(at: index).id, tier: tier)?.image
             ?? renderers.last?.image(forItemAt: index)
+    }
+
+    /// The scroll view under the tiles, for iOS 26's scroll edge effects (a header registers itself with
+    /// `UIScrollEdgeElementContainerInteraction`; the effect blurs the tiles behind it).
+    public var edgeEffectScrollView: UIScrollView { scrollView }
+
+    /// Reads every visible tile's selection again (`TimelineViewDelegate.timelineView(_:isItemSelectedAt:)`).
+    public func reloadSelection() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for renderer in renderers { renderer.refreshSelection() }
+        CATransaction.commit()
+    }
+
+    @objc private func handleSelectPan(_ gesture: UIPanGestureRecognizer) {
+        let point = gesture.location(in: self)
+        switch gesture.state {
+        case .began:
+            selectStart = engine.item(at: point)
+            if let selectStart { delegate?.timelineView(self, didDragSelectFrom: selectStart, to: selectStart, ended: false) }
+        case .changed:
+            // shortcut: no scrolling at the screen's edges while dragging; select a longer run in steps (scroll, drag again)
+            guard let selectStart, let index = engine.item(at: point) else { return }
+            delegate?.timelineView(self, didDragSelectFrom: selectStart, to: index, ended: false)
+        case .ended, .cancelled, .failed:
+            if let selectStart {
+                delegate?.timelineView(self, didDragSelectFrom: selectStart, to: engine.item(at: point) ?? selectStart, ended: true)
+            }
+            selectStart = nil
+        default: break
+        }
+    }
+
+    /// Reads these items' badges again (`MediaItem.badgeSymbol`) without reloading anything else.
+    public func reloadItems(_ indices: some Sequence<Int>) {
+        let set = Set(indices)
+        guard !set.isEmpty else { return }
+        for renderer in renderers { renderer.refreshBadges(set) }
     }
 
     /// Leaves a hole where an item is, while something else is drawing it.
@@ -477,6 +580,12 @@ extension TimelineView: UIScrollViewDelegate {
 }
 
 extension TimelineView: UIGestureRecognizerDelegate {
+    public override func gestureRecognizerShouldBegin(_ gesture: UIGestureRecognizer) -> Bool {
+        guard gesture === selectPan else { return super.gestureRecognizerShouldBegin(gesture) }
+        let v = selectPan.velocity(in: self)
+        return isSelecting && engine.phase == .resting && abs(v.x) > abs(v.y) * 1.2
+    }
+
     public func gestureRecognizer(_ gesture: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
         gesture === pinch && other === scrollView.panGestureRecognizer
     }
@@ -499,6 +608,10 @@ extension TimelineView: GridRendererDelegate {
         store.bestImage(for: id, tier: tier)
     }
 
+    func rendererIsSelected(at index: Int) -> Bool {
+        isSelecting && delegate?.timelineView(self, isItemSelectedAt: index) == true
+    }
+
     func rendererLoad(at index: Int, id: String, tier: Int, handler: @escaping @MainActor (CGImage) -> Void) -> any MediaRequest {
         guard let library else { return NoRequest() }
         return library.requestImage(at: index, kind: .thumbnail(pixels: tier)) { [store] image, isFinal in
@@ -508,6 +621,73 @@ extension TimelineView: GridRendererDelegate {
     }
 
     private struct NoRequest: MediaRequest { func cancel() {} }
+}
+
+// MARK: - Long press
+
+extension TimelineView: UIContextMenuInteractionDelegate {
+    public func contextMenuInteraction(_ interaction: UIContextMenuInteraction,
+                                       configurationForMenuAtLocation location: CGPoint) -> UIContextMenuConfiguration? {
+        let point = interaction.view.map { convert(location, from: $0) } ?? location
+        guard engine.phase == .resting, !isSelecting, let placement = engine.dominantPlacement,
+              !engine.levels[placement.level].isOverview, let index = engine.item(at: point),
+              let menu = delegate?.timelineView(self, menuForItemAt: index) else { return nil }
+        let item = library?.item(at: index)
+        let image = thumbnail(forItemAt: index)
+        let room = bounds.width
+        return UIContextMenuConfiguration(identifier: NSNumber(value: index), previewProvider: {
+            // the whole photo, at its own proportions (the tile shows a square crop)
+            guard let image, let item else { return nil }
+            let preview = UIViewController()
+            let view = UIImageView(image: UIImage(cgImage: image))
+            view.contentMode = .scaleAspectFill
+            view.clipsToBounds = true
+            preview.view = view
+            let width = min(room - 40, 360)
+            preview.preferredContentSize = CGSize(width: width, height: min(width / max(item.aspectRatio, 0.3), 520))
+            return preview
+        }, actionProvider: { _ in menu })
+    }
+
+    public func contextMenuInteraction(_ interaction: UIContextMenuInteraction,
+                                       previewForHighlightingMenuWithConfiguration configuration: UIContextMenuConfiguration) -> UITargetedPreview? {
+        // lift the tile itself: a stand-in at its frame with its picture
+        guard let index = (configuration.identifier as? NSNumber)?.intValue, let frame = frameForItem(at: index) else { return nil }
+        let stand = UIImageView(frame: frame)
+        stand.image = thumbnail(forItemAt: index).map { UIImage(cgImage: $0) }
+        stand.contentMode = .scaleAspectFill
+        stand.clipsToBounds = true
+        addSubview(stand)
+        lifted = stand
+        let parameters = UIPreviewParameters()
+        parameters.visiblePath = UIBezierPath(roundedRect: stand.bounds, cornerRadius: 6)
+        return UITargetedPreview(view: stand, parameters: parameters)
+    }
+
+    /// The menu closing: it shrinks back into the stand-in, which then goes.
+    public func contextMenuInteraction(_ interaction: UIContextMenuInteraction,
+                                       previewForDismissingMenuWithConfiguration configuration: UIContextMenuConfiguration) -> UITargetedPreview? {
+        lifted.map { UITargetedPreview(view: $0) }
+    }
+
+    public func contextMenuInteraction(_ interaction: UIContextMenuInteraction, willEndFor configuration: UIContextMenuConfiguration,
+                                       animator: (any UIContextMenuInteractionAnimating)?) {
+        let stand = lifted
+        lifted = nil
+        if let animator { animator.addCompletion { stand?.removeFromSuperview() } } else { stand?.removeFromSuperview() }
+    }
+
+    public func contextMenuInteraction(_ interaction: UIContextMenuInteraction,
+                                       willPerformPreviewActionForMenuWith configuration: UIContextMenuConfiguration,
+                                       animator: any UIContextMenuInteractionCommitAnimating) {
+        // tapping the preview opens the photo, as in Photos
+        guard let index = (configuration.identifier as? NSNumber)?.intValue else { return }
+        animator.preferredCommitStyle = .dismiss
+        animator.addCompletion { [weak self] in
+            guard let self else { return }
+            delegate?.timelineView(self, didSelectItemAt: index)
+        }
+    }
 }
 
 // MARK: - Accessibility and keyboard
@@ -522,20 +702,20 @@ extension TimelineView {
                 let element = TileAccessibilityElement(accessibilityContainer: self)
                 element.accessibilityFrameInContainerSpace = frame.intersection(bounds)
                 element.accessibilityTraits = [.image, .button]
-                let kind = item.isVideo ? "Video" : "Photo"
+                let kind = item.isVideo ? localized("Video") : localized("Photo")
                 element.accessibilityLabel = item.creationDate.map { "\(kind), \($0.formatted(date: .long, time: .shortened))" } ?? kind
                 element.onActivate = { [weak self] in
                     guard let self else { return false }
                     if engine.levels[placement.level].isOverview {
-                        setLevel(min(initialLevel, engine.levels.count - 1), at: CGPoint(x: frame.midX, y: frame.midY))
+                        setLevel(min(placement.level + 1, engine.levels.count - 1), at: CGPoint(x: frame.midX, y: frame.midY))
                     } else {
                         delegate?.timelineView(self, didSelectItemAt: index)
                     }
                     return true
                 }
                 element.accessibilityCustomActions = [
-                    UIAccessibilityCustomAction(name: "Zoom In") { [weak self] _ in self?.zoomIn(); return true },
-                    UIAccessibilityCustomAction(name: "Zoom Out") { [weak self] _ in self?.zoomOut(); return true },
+                    UIAccessibilityCustomAction(name: localized("Zoom In")) { [weak self] _ in self?.zoomIn(); return true },
+                    UIAccessibilityCustomAction(name: localized("Zoom Out")) { [weak self] _ in self?.zoomOut(); return true },
                 ]
                 return element
             }

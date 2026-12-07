@@ -28,7 +28,6 @@ public final class PhotoKitLibrary: NSObject, MediaLibrary {
     public override init() {
         assets = PhotoKitLibrary.fetch()
         super.init()
-        manager.allowsCachingHighQualityImages = false
         let observer = ChangeObserver { [weak self] change in self?.apply(change) }
         PHPhotoLibrary.shared().register(observer)
         self.observer = observer
@@ -81,6 +80,10 @@ public final class PhotoKitLibrary: NSObject, MediaLibrary {
             options.resizeMode = .exact
             size = CGSize(width: maxPixels, height: maxPixels)
             mode = .aspectFit
+        case .original:
+            options.resizeMode = .none
+            size = PHImageManagerMaximumSize
+            mode = .default
         }
 
         let request = Request(manager: manager)
@@ -158,8 +161,8 @@ public final class PhotoKitLibrary: NSObject, MediaLibrary {
         options.isNetworkAccessAllowed = true
         manager.requestPlayerItem(forVideo: assets.object(at: index), options: options) { @Sendable item, _ in
             let item = SendableBox(item)
-            DispatchQueue.main.async { [weak presenter] in
-                guard let presenter, let item = item.value else { return }
+            DispatchQueue.main.async {
+                guard let item = item.value else { return }
                 let controller = AVPlayerViewController()
                 controller.player = AVPlayer(playerItem: item)
                 presenter.present(controller, animated: true) { controller.player?.play() }
